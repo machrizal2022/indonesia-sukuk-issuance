@@ -1,0 +1,734 @@
+---
+title: "How much of an Indonesian sukuk issue appears in reported holdings?"
+author: "Machrizal Perdana Putra"
+subtitle: "Indonesia | Monthly securities and ownership records, 2023–2024"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+    theme: readable
+    self_contained: true
+---
+
+I started with a question about demand for Indonesian sukuk. KSEI publishes monthly ownership records, so I can see the amount attributed to investors on a reporting date. To see what those figures can tell us about an unfamiliar security, I compare two ways of testing the same model.
+
+A security can appear in several months. If I train on its March record and test on its April record, the model has already seen its issue size, payment schedule and tenor. In the second test, I keep every observation for a security on the same side of the split.
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo=TRUE, message=FALSE, warning=FALSE, fig.width=10, fig.height=5.5, dpi=110)
+library(dplyr)
+library(readr)
+library(lubridate)
+library(stringr)
+library(ggplot2)
+library(patchwork)
+library(xgboost)
+library(shapviz)
+theme_set(theme_minimal(base_size=13))
+set.seed(123)
+```
+
+# Data
+
+I combined KSEI's monthly securities and ownership files for 2023 and 2024. The [merged CSV](https://github.com/machrizal2022/KSEI-Securities-Data-Sukuk-Transactions-Holdings/blob/fe2dfea4b294d54318675e9f31f955940e5730d9/sukuk_master_own.csv) contains several instrument types. I keep sukuk, SBSN, crowdfunding sukuk and SPN records whose codes contain SPNS.
+
+```{r source}
+file <- "data/sukuk_master_own.csv"
+if (!file.exists(file)) {
+  dir.create("data", showWarnings=FALSE)
+  download.file("https://raw.githubusercontent.com/machrizal2022/KSEI-Securities-Data-Sukuk-Transactions-Holdings/fe2dfea4b294d54318675e9f31f955940e5730d9/sukuk_master_own.csv", file, mode="wb")
+}
+sukuk <- read_csv(file, show_col_types=FALSE) |> janitor::clean_names()
+num <- function(x) if (is.numeric(x)) x else parse_number(as.character(x))
+raw_n <- nrow(sukuk)
+sukuk <- sukuk %>%
+  select(-any_of(
+    c(
+      "status",
+      "stock_exchange",
+
+      "form",
+      "eff_date_isin",
+      "expire_date",
+      "exercise_price",
+      "nominal_value",
+      "num_of_sec",
+      "local_(%)",
+      "foreign_(%)",
+      "total_(%)",
+      "closing_price",
+      "sec_num",
+      'price2',
+      "local_percent",
+      "foreign_percent",
+      "total_percent"
+    )
+  ))
+
+# Filter the dataset to include only Sukuk-related instruments: SUKUK, SBSN, SUKUK CROWD FUNDING,
+# and SPN types specifically labeled with "SPNS" in their code
+sukuk <- sukuk %>%
+  filter(
+    type %in% c("SUKUK", "SBSN", "SUKUK CROWD FUNDING") |
+      (type == "SPN" & str_detect(code, "SPNS")))
+selected_n <- nrow(sukuk)
+print(table(sukuk$type, sukuk$currency))
+```
+
+# Preparing the records
+
+```{r missing}
+visdat::vis_miss(sukuk)
+```
+
+I code the rate as zero for crowdfunding and drop other rows with missing rates. I use the reporting date when the listing date is missing. Missing sectors default to Government, missing payment frequencies to Specific Date, and missing rate types to Floating/Variable. These assumptions can affect the sector and tenor comparisons.
+
+```{r clean}
+if ("interest" %in% names(sukuk)) {
+  sukuk <- sukuk  %>%
+    mutate(interest = num(interest),
+           interest = ifelse((("type" %in% names(sukuk)) &
+                                str_detect(str_to_lower(type), "crowd")
+           ) |
+             (("description" %in% names(sukuk)) &
+                str_detect(str_to_lower(description), "crowd")
+             ), 0, interest))
+}
+
+# Remove rows with missing interest values, as handling them is beyond the scope of this analysis
+sukuk <- sukuk %>%
+  filter(!is.na(interest))
+sukuk <- sukuk  %>%
+  select(-any_of(c("current_amt","total_scripless")))
+sukuk <- sukuk %>%
+  mutate(
+    # 1. Impute missing interest frequency as "SPECIFIC DATE"
+    interest_freq = if_else(is.na(interest_freq) | interest_freq == "",
+                            "SPECIFIC DATE", interest_freq),
+
+    # Use the observation date when the listing date is unavailable.
+    listing_date = if_else(is.na(listing_date), date, listing_date),
+
+    # 3. Assign missing sector values to "GOVERNMENT",
+    sector = if_else(is.na(sector) | sector == "",
+                     "GOVERNMENT", sector),
+
+    # 4. Impute missing interest_type as "Floating/Variable",
+    interest_type = if_else(is.na(interest_type) | interest_type == "",
+                            "Floating/Variable", interest_type)
+  )
+sapply(sukuk, function(x) sum(is.na(x)))
+```
+
+## Ownership and tenor
+
+I add the local and foreign columns within each of nine ownership categories and sum the results. A missing component makes the corresponding pair missing. The row sum skips those pairs, which can understate holdings.
+
+```{r holdings}
+groups <- c("is","cp","pf","ib","id","mf","sc","fd","ot")
+pairs <- sapply(groups, function(g) {
+  num(sukuk[[paste0("local_",g)]]) + num(sukuk[[paste0("foreign_",g)]])
+})
+sukuk$total_own <- rowSums(pairs, na.rm=TRUE)
+sukuk <- select(sukuk, -starts_with("local_"), -starts_with("foreign_"),
+                -any_of(c("total_foreign","total_local")))
+to_date <- function(x) {
+  if (is.numeric(x)) as.Date(x, origin = "1899-12-30")
+  else as.Date(parse_date_time(as.character(x), orders = c("ymd","dmy","mdy")), origin = "1970-01-01")
+}
+date_cols <- intersect(names(sukuk), c("date","listing_date","maturity_date"))
+if (length(date_cols)) sukuk <- sukuk |> mutate(across(all_of(date_cols), to_date)) # convert them into proper Date objects
+
+# calculate the tenor ('mature') in years = (maturity - listing) / 365.25
+if (all(c("listing_date","maturity_date") %in% names(sukuk))) {
+  sukuk <- sukuk |> mutate(mature = as.numeric(maturity_date - listing_date) / 365.25)
+}
+
+sukuk <- sukuk %>%
+  mutate(
+    interest_freq_clean = str_trim(str_to_lower(interest_freq)), # Clean interest frequency text: convert to lowercase and trim spaces
+
+    interest_freq_num = case_when(
+      interest_freq_clean == "specific date" ~ 1,
+      interest_freq_clean == "monthly"       ~ 12,
+      interest_freq_clean == "3 months"      ~ 4,
+      interest_freq_clean == "4 months"      ~ 3,
+      interest_freq_clean == "semi-annual"   ~ 2
+    ),
+# Calculate total number of payments over the sukuk’s lifetime
+# (tenor in years * number of payments per year)
+    payments_count = as.integer(round(mature * interest_freq_num))
+# Drop the temporary cleaned text column to keep dataset tidy
+
+  ) %>%
+  select(-interest_freq_clean)
+```
+
+## What the ratio measures
+
+I divide reported holdings by the original issue amount and cap the ratio at one. For example, holdings of 80 on an original amount of 100 give 0.80. Holdings of 100 and 110 both give 1.00. This loses information above the cap. The source has no order book, so a value of one cannot establish oversubscription at launch.
+
+The code retains the original variable name `subscription_rate`. The timing and payment measures below are exploratory calculations. The model excludes measures derived from ownership and elapsed time.
+
+```{r features}
+sukuk <- sukuk %>%
+  mutate(
+    days_purchase = as.numeric(date - listing_date)+ 1,
+    curr_amt = as.numeric(originated_amt - total_own),
+    sold_per_day = as.numeric(total_own / days_purchase),
+    subscription_rate = as.numeric (pmin(total_own / originated_amt,1.0)),
+    absorption_speed = as.numeric(subscription_rate / log1p(days_purchase)),
+
+  )
+
+# Map sector into broader categories and drop raw 'sector' column
+map_sector <- function(x) {
+  s <- toupper(trimws(as.character(x)))
+  case_when(
+    # Finance
+    s %in% c("BANK","FINANCIAL INSTITUTION","INVESTMENT COMPANY","OTHERS - FINANCE") ~ "Finance",
+    # Consumer & Services
+    s %in% c("ADVERTISING,PRINTING AND MEDIA","COSMETICS AND HOUSEHOLD","FOOD & BEVERAGES","HOUSEWARE",
+             "PHARMACEUTICALS","HEALTH CARE","RESTAURANT, HOTEL & TOURISM","TEXTILE, GARMENT",
+             "TELECOMUNICATION","OTHERS - CONSUMER GOODS INDUSTRY","OTHERS - TRADE, SERVICES & INVESTMENT") ~ "Consumer & Services",
+    # Industry & Manufacturing
+    s %in% c("AUTOMOTIVE AND COMPONENTS","BUILDING CONSTRUCTION","CONSTRUCTION","NON BUILDING CONSTRUCTION",
+             "ELECTRONICS","MACHINERY AND HEAVY EQUIPMENT","PLASTICS & PACKAGING","PULP & PAPER",
+             "WOOD INDUSTRIES","OTHER - BASIC INDUSTRY AND CHEMICALS","OTHER SECTORS","COMPUTER AND SERVICES") ~ "Industry & Manufacturing",
+    # Natural Resources
+    s %in% c("ANIMAL HUSBANDRY","COAL MINING","CRUDE PETROLEUM & NATURAL GAS PROD.","FISHERY",
+             "LAND/STONE QUARRYING","METAL AND ALLIED PRODUCTS","METAL AND MINERAL MINING",
+             "PLANTATION","ENERGY","OTHERS - MINING") ~ "Natural Resources",
+    # Infrastructure & Transportation
+    s %in% c("TOLL ROAD, AIRPORT, HARBOR & ALLIED PROD.","TRANSPORTATION","PROPERTY AND REAL ESTATE",
+             "OTHERS - INFRASTRUCTURE, UTILITIES & TRANSPORTATIO") ~ "Infrastructure & Transportation",
+    # Government
+    s %in% c("GOVERNMENT") ~ "Government",
+    TRUE ~ NA_character_
+  )
+}
+
+if ("sector" %in% names(sukuk)) {
+  sukuk <- sukuk |> mutate(sector_type = map_sector(sector)) |> select(-sector)
+}
+
+# Estimate total interest payments
+sukuk <- sukuk |>
+  mutate(
+    payments_interest = ifelse(!is.na(payments_count) & !is.na(interest) & !is.na(total_own),
+                            payments_count * (interest/100) * total_own, NA_real_)
+  )
+sukuk <- filter(sukuk, originated_amt > 0, is.finite(subscription_rate), !is.na(code))
+knitr::kable(data.frame(Source=raw_n, Selected=selected_n, Retained=nrow(sukuk),
+                        Codes=n_distinct(sukuk$code), Dates=n_distinct(sukuk$date)))
+knitr::kable(sukuk |> group_by(type) |>
+  summarise(records=n(), codes=n_distinct(code), mean_ratio=mean(subscription_rate),
+            at_cap=mean(subscription_rate==1)), digits=3)
+```
+
+# Exploring the sample
+
+## Distributions and unusual values
+
+Each row represents a security on a reporting date. I flag values more than 1.5 interquartile ranges beyond either quartile and keep them in the sample. A large issue can be a valid observation.
+
+```{r distributions, fig.height=8}
+num_sukuk <- dplyr::select_if(sukuk, is.numeric)
+
+# Reshape (melt) into long format: variable name + value
+dt_long <- reshape2::melt(num_sukuk,
+                variable.name = "variable",
+                value.name = "value",
+                na.rm = TRUE)
+# Plot histogram for each numeric variable
+ggplot(dt_long, aes(x = value)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") +
+  facet_wrap(~ variable, scales = "free", ncol = 5) +
+  labs(title = "Distributions of numeric fields",
+       x = NULL, y = "Count") +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1))
+outlier_summary_table <- function(sukuk) {
+  # Inner function to find outliers in a numeric vector
+  find_outliers_iqr <- function(x) {
+    if (!is.numeric(x)) return(NULL)
+    Q1 <- quantile(x, 0.25, na.rm = TRUE)
+    Q3 <- quantile(x, 0.75, na.rm = TRUE)
+    IQR_val <- Q3 - Q1
+    lower_bound <- Q1 - 1.5 * IQR_val
+    upper_bound <- Q3 + 1.5 * IQR_val
+    outliers <- x[which(x < lower_bound | x > upper_bound)]
+    return(outliers)
+  }
+
+  # Identify numeric columns
+  numeric_cols <- sapply(sukuk, is.numeric)
+
+  # Get outliers for each numeric column
+  outliers_list <- lapply(sukuk[, numeric_cols, drop=FALSE], find_outliers_iqr)
+  outlier_counts <- sapply(outliers_list, length)
+  sample_sizes <- sapply(sukuk[, numeric_cols, drop=FALSE], function(x) sum(!is.na(x)))
+  outlier_percentages <- round((outlier_counts / sample_sizes) * 100, 2)
+
+  # Create summary table
+  outlier_summary <- data.frame(
+    N = sample_sizes,
+    Outliers_Count = outlier_counts,
+    Outlier_Percentage = outlier_percentages
+  )
+
+  # Add interpretation
+  outlier_summary$Interpretation <- ifelse(
+    outlier_summary$Outlier_Percentage > 10,
+    "High number of outliers",
+    ifelse(
+      outlier_summary$Outlier_Percentage > 5,
+      "Moderate number of outliers",
+      "Low number of outliers"
+    )
+  )
+
+
+  invisible(outlier_summary)
+}
+knitr::kable(outlier_summary_table(sukuk), digits=2)
+```
+
+```{r boxes, fig.height=7}
+create_boxplot <- function(sukuk, var_name, title = NULL) {
+  if (is.null(title)) title <- gsub("_", " ", var_name)
+  ggplot(sukuk, aes(x = "", y = .data[[var_name]])) +
+    geom_boxplot(fill = "skyblue", outlier.color = "red", na.rm = TRUE) +
+    labs(title = title, y = gsub("_", " ", var_name)) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(size = 10, face = "bold"),
+      panel.border = element_rect(color = "black", fill = NA, linewidth = 0.7),
+      panel.grid.major.x = element_blank(),
+      axis.title.x = element_blank(),
+      axis.text.x  = element_blank(),
+      axis.title.y = element_blank()
+    )
+}
+
+# Select all numeric variables from sukuk
+vars_boxplot <- names(sukuk)[sapply(sukuk, is.numeric)]
+
+# Generate a list of boxplots (one for each numeric variable)
+plot_list <- lapply(vars_boxplot, function(v) create_boxplot(sukuk, v))
+
+# Arrange and display boxplots in a grid layout (5 columns per row)
+gridExtra::grid.arrange(grobs = plot_list, ncol = 5)
+knitr::kable(psych::describe(num_sukuk)[,c("n","mean","median","sd","skew")],digits=3)
+```
+
+## Monthly observations
+
+The upper chart weights each security record equally. The lower chart sums original amounts for securities present in each snapshot. A security can contribute to several bars. The analysis does not convert currencies, so the raw size totals are only a diagnostic of the data as recorded.
+
+```{r monthly, fig.height=8}
+sukuk_trends <- sukuk %>%
+  mutate(
+    date_clean = as.Date(date, origin = "1970-01-01"),
+    year = year(date_clean),
+    month = month(date_clean)
+  )
+
+# Aggregate by year-month
+monthly_trends <- sukuk_trends %>%
+  group_by(year, month) %>%
+  summarise(
+    avg_subscription_rate = mean(subscription_rate, na.rm = TRUE),
+    total_volume = sum(originated_amt, na.rm = TRUE) / 1e12,  # in trillion
+    count_issuances = n(),
+    .groups = 'drop'
+  )
+
+# PLOT 1: Ownership Ratio Trends by Month (Faceted by Year)
+p1 <- ggplot(monthly_trends, aes(x = month, y = avg_subscription_rate)) +
+  geom_line(color = "#0072B2", size = 1) +
+  geom_point(color = "#0072B2", size = 2.5) +
+  # Add value labels above each point
+  geom_text(aes(label = round(avg_subscription_rate, 2)), vjust = -1.5, size = 2, color = "black") +
+  facet_wrap(~ year) +
+  labs(
+    title = "Average Ownership Ratio Trends by Month",
+    subtitle = "Comparison of monthly performance across years",
+    x = "Month",
+    y = "Average Ownership Ratio"
+  ) +
+  scale_x_continuous(breaks = c(1, 4, 7, 10, 12), labels = c("Jan", "Apr", "Jul", "Oct", "Dec")) +
+  expand_limits(y = max(monthly_trends$avg_subscription_rate) * 1.15)  # Add space for labels
+
+
+# PLOT 2: Volume Trends by Month (Faceted by Year)
+p2 <- ggplot(monthly_trends, aes(x = month, y = total_volume)) +
+  geom_col(fill = "#56B4E9", alpha = 0.8) +
+  # Add value labels above each bar
+  geom_text(aes(label = round(total_volume, 2)), vjust = -0.5, size = 2, color = "black") +
+  facet_wrap(~ year) +
+  labs(
+    title = "Original amounts in each monthly snapshot",
+    subtitle = "Volume distribution across years",
+    x = "Month",
+    y = "Volume (Trillions)" # Label adjusted to match the calculation (1e12)
+  ) +
+  scale_x_continuous(breaks = c(1, 4, 7, 10, 12), labels = c("Jan", "Apr", "Jul", "Oct", "Dec")) +
+  expand_limits(y = max(monthly_trends$total_volume) * 1.1)  # Add space for labels
+
+# --- COMBINING p1 AND p2 VERTICALLY ---
+gridExtra::grid.arrange(
+  p1,
+  p2,
+  ncol = 1, # Set the layout to 1 column (top-bottom)
+  top = "Monthly Trend Analysis : Ownership Ratio & Volume Trends" # Main Title
+)
+```
+
+## Rates, tenor and sector
+
+Red diamonds mark the group averages. The observations near one make it useful to look at the lower tail as well.
+
+```{r comparisons, fig.height=12}
+sukuk_impact <- sukuk %>%
+  mutate(
+    # Interest rate bins
+    interest_bin = cut(interest,
+                      breaks = c(-Inf, 3, 6, 9, 12, Inf),
+                      labels = c("0-3%", "3-6%", "6-9%", "9-12%", "12%+")),
+
+    # Tenor bins
+    tenor_bin = cut(mature,
+                   breaks = c(-Inf, 2, 5, 10, 20, Inf),
+                   labels = c("≤2Y", "2-5Y", "5-10Y", "10-20Y", "20Y+")),
+
+    # Performance categories for coloring
+    performance = cut(subscription_rate,
+                     breaks = c(-Inf, 0.6, 0.8, 1),
+                     labels = c("Up to 60%", "60–80%", "Above 80%"))
+  )
+
+p1 <- sukuk_impact %>%
+  filter(!is.na(interest_bin)) %>%
+  ggplot(aes(x = interest_bin, y = subscription_rate, fill = interest_bin)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  geom_jitter(width = 0.2, alpha = 0.4, size = 1) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 4,
+               fill = "red", color = "darkred") +
+  scale_fill_brewer(palette = "Blues", name = "Interest Rate") +
+  labs(
+    title = "Ownership ratio by recorded rate",
+    subtitle = "Red diamonds show mean values",
+    x = "Interest Rate Range",
+    y = "Ownership Ratio"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "none"
+  )
+
+p2 <- sukuk_impact %>%
+  filter(!is.na(tenor_bin)) %>%
+  ggplot(aes(x = tenor_bin, y = subscription_rate, fill = tenor_bin)) +
+  geom_boxplot(alpha = 0.7, outlier.alpha = 0.5) +
+  geom_jitter(width = 0.2, alpha = 0.4, size = 1) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 4,
+               fill = "red", color = "darkred") +
+  scale_fill_brewer(palette = "Greens", name = "Tenor") +
+  labs(
+    title = "Ownership ratio by tenor",
+    subtitle = "Red diamonds show mean values",
+    x = "Tenor Range",
+    y = "Ownership Ratio"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    legend.position = "none"
+  )
+
+# performance distribution
+p3 <- sukuk_impact %>%
+  filter(!is.na(performance)) %>%
+  ggplot(aes(x = performance, fill = performance)) +
+  geom_bar(alpha = 0.8) +
+  scale_fill_brewer(palette = "Set2") +
+  labs(
+    title = "Distribution of Sukuk Subscription Performance",
+    x = "Performance Category",
+    y = "Number of monthly records"
+  ) +
+  theme_minimal() +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    legend.position = "none"
+  )
+
+
+combined_plot <- p1 / p2 / p3 +
+  plot_annotation(
+    title = "Ownership by security characteristics",
+    theme = theme(plot.title = element_text(size = 16, face = "bold"))
+  )
+
+combined_plot
+
+
+```
+
+```{r sector}
+  sector_performance <- sukuk_impact %>%
+    group_by(sector_type) %>%
+    summarise(
+      avg_subscription = mean(subscription_rate, na.rm = TRUE),
+      count = n(),
+      .groups = 'drop'
+    ) %>%
+    filter(count >= 10) %>%  # Only sectors with sufficient data
+    arrange(avg_subscription) %>%
+    mutate(
+      sector_type = factor(sector_type, levels = sector_type),
+      label = paste0(round(avg_subscription, 3), " (n=", count, ")")
+    )
+
+  p2 <- ggplot(sector_performance, aes(x = sector_type, y = avg_subscription)) +
+    geom_col(aes(fill = avg_subscription), alpha = 0.8, width = 0.7) +
+    geom_text(aes(label = round(avg_subscription, 3)),
+              hjust = -0.1, size = 3, fontface = "bold") +
+    scale_fill_gradient2(
+      low = "lightcoral",
+      mid = "lightblue",
+      high = "steelblue",
+      midpoint = mean(sector_performance$avg_subscription),
+      name = "Avg Rate"
+    ) +
+    coord_flip() +
+    labs(
+      title = "Sector Performance Comparison",
+      subtitle = "Average ownership ratio by project sector",
+      x = "Sector Type",
+      y = "Average Ownership Ratio"
+    ) +
+    theme_minimal() +
+    theme(
+      plot.title = element_text(face = "bold", size = 14),
+      legend.position = "right"
+    )
+  p2
+```
+
+## Correlation
+
+The same ownership figures enter several calculations. Some correlations therefore follow directly from the formulas.
+
+```{r correlation, fig.height=8}
+cor_matrix <- cor(num_sukuk, use = "complete.obs")
+
+# Create the correlation plot visualization
+corrplot::corrplot(cor_matrix,
+         method = "circle",           # Use circles instead of squares
+         type = "full",               # Show full matrix, not just upper/lower triangle
+         col = colorRampPalette(c("red", "white", "steelblue"))(150),  # Custom color palette
+         addCoef.col = "black",       # Show correlation coefficients in black
+         number.cex = 0.7,            # Size of correlation text
+         tl.col = "black",            # Text label color
+         tl.srt = 45,                 # Rotate text labels
+         diag = TRUE,                 # Show diagonal elements
+         mar = c(0, 0, 1, 0),         # Margins
+         title = "Correlation Matrix",
+         tl.cex = 0.8,                # Text label size
+         cl.cex = 0.8,                # Color legend text size
+         cl.ratio = 0.15,             # Color legend width ratio
+         cl.align = "r",              # Color legend alignment
+         order = "hclust",            # Hierarchical clustering order
+         addrect = 3,                 # Add rectangles around clusters
+         rect.col = "black",          # Rectangle color
+         rect.lwd = 3,                # Rectangle line width
+         is.corr = TRUE)              # Confirm it's a correlation matrix
+```
+
+# Regression diagnostics
+
+I compare the log and raw specifications to inspect collinearity. Several inputs in these regressions depend on the response. Their in-sample fit would overstate what is available to someone assessing a new security.
+
+```{r regression}
+sukuk_log <- num_sukuk %>%
+   mutate(
+    # Apply log transformation (log1p = log(1+x)) to reduce skewness
+    originated_amt_log    = log1p(originated_amt),
+    total_own_log         = log1p(total_own),
+    sold_per_day_log      = log1p(sold_per_day),
+    payments_interest_log = log1p(payments_interest)
+  ) %>%
+  select(-sold_per_day,-originated_amt,-total_own, -payments_interest )
+
+
+# Fit a linear regression model with subscription_rate as the dependent variable.
+# All predictors are included except curr_amt (excluded due to high collinearity).
+fit <- lm(subscription_rate ~. -curr_amt, data = sukuk_log)
+summary (fit)
+car::vif(fit)
+fit <- lm(subscription_rate ~. -curr_amt, data = num_sukuk)
+car::vif(fit)
+```
+
+# Testing the model
+
+Both tests use five inputs available from security terms. For each split, I choose the number of trees by five-fold cross-validation inside the training set. I fit the final model once and compare it with a prediction that always uses the training mean. For the security split I also keep codes together within the validation folds.
+
+```{r models}
+features <- c("originated_amt","interest","mature","payments_count","interest_freq_num")
+X <- as.matrix(sukuk[features])
+y <- sukuk$subscription_rate
+codes <- sukuk$code
+stopifnot(length(y)==nrow(X), all(is.finite(y)))
+params <- list(
+  booster = "gbtree",
+  objective = "reg:squarederror",
+  eval_metric = "rmse",
+  eta = 0.05,
+  max_depth = 6,
+  min_child_weight = 5,
+  subsample = 0.8,
+  colsample_bytree = 0.8,
+  lambda = 1.0,    # L2 regularization
+  alpha  = 0.0,    # L1 regularization
+  nthread = 2
+)
+
+evaluate <- function(grouped) {
+  set.seed(123)
+  unit <- if (grouped) codes else seq_along(y)
+  ids <- unique(unit)
+  train_ids <- sample(ids, floor(0.8 * length(ids)))
+  idx <- which(unit %in% train_ids)
+  test <- which(!unit %in% train_ids)
+  overlap <- length(intersect(codes[idx], codes[test]))
+  if (grouped) stopifnot(overlap==0)
+  fold_id <- sample(rep(1:5,length.out=length(train_ids)))
+  folds <- lapply(1:5,function(k) which(unit[idx] %in% train_ids[fold_id==k]))
+  train <- xgb.DMatrix(X[idx,,drop=FALSE],label=y[idx])
+  cv <- xgb.cv(params=params,data=train,nrounds=5000,folds=folds,
+               early_stopping_rounds=100,verbose=0)
+  rounds <- which.min(cv$evaluation_log$test_rmse_mean)
+  model <- xgb.train(params=params,data=train,nrounds=rounds,verbose=0)
+  actual <- y[test]
+  estimate <- predict(model,X[test,,drop=FALSE])
+  score <- function(p) {
+    err <- actual-p
+    c(RMSE=sqrt(mean(err^2)), MAE=mean(abs(err)),
+      R2=1-sum(err^2)/sum((actual-mean(actual))^2))
+  }
+  scores <- rbind(score(mean(y[idx])),score(estimate))
+  metrics <- data.frame(split=if(grouped) "Security" else "Row",
+    model=c("Mean","XGBoost"),train=length(idx),test=length(test),
+    shared_codes=overlap,rounds=c(NA,rounds),scores)
+  list(model=model,test=test,pred=estimate,metrics=metrics)
+}
+row_run <- evaluate(FALSE)
+code_run <- evaluate(TRUE)
+results <- bind_rows(row_run$metrics,code_run$metrics)
+knitr::kable(results,digits=4)
+```
+
+The row split puts **`r results$shared_codes[2]` codes** in both sets. The security split shares none. Its mean absolute error is **`r round(100*results$MAE[4],2)` percentage points**, compared with **`r round(100*results$MAE[2],2)`** for the random row split. Both tests use the same calendar period, so neither measures performance in future months.
+
+```{r comparison}
+chart <- ggplot(results,aes(x=MAE*100,y=split,fill=model)) +
+  geom_col(position=position_dodge(width=.75),width=.62) +
+  geom_text(aes(label=sprintf("%.2f",MAE*100)),position=position_dodge(width=.75),hjust=-.2,size=4.5) +
+  scale_x_continuous(expand=expansion(mult=c(0,.18))) +
+  scale_y_discrete(labels=c(Row="Random rows",Security="Unseen securities")) +
+  scale_fill_manual(values=c(Mean="#A9C2D3",XGBoost="#007466"),
+                    labels=c(Mean="Training mean",XGBoost="XGBoost")) +
+  labs(title="How much does the test split change prediction error?",
+       subtitle="Mean absolute error in percentage points, lower is better",
+       x=NULL,y=NULL,fill=NULL,caption="KSEI monthly records, 2023–2024   |   One split per design") +
+  theme(legend.position="bottom",plot.title=element_text(face="bold"), plot.margin=margin(15,22,15,22),
+        panel.grid.major.y=element_blank())
+chart
+dir.create("results",showWarnings=FALSE)
+ggsave("results/model-comparison.png",chart,width=9,height=4,dpi=160,bg="white")
+write_csv(results,"results/metrics.csv")
+```
+
+## Where the model misses
+
+For the remaining plots I use the held-out security codes. Points above the red diagonal indicate overprediction. Negative residuals also mean that the estimate was too high.
+
+```{r diagnostics, fig.height=4}
+xgb_fit <- code_run$model
+pred <- code_run$pred
+y_test <- y[code_run$test]
+par(mfrow=c(1,3),mar=c(4,4,3,1))
+plot(y_test, pred,
+     xlab = "Observed ratio", ylab = "Predicted subsciption_rate",
+     main = "XGBoost: Predicted vs Actual", pch = 16, cex = 0.6)
+abline(0, 1, col = "red", lwd = 2)
+
+# Residual diagnostics
+resid <- y_test - pred
+hist(resid, breaks = 40, main = "Residuals Histogram", xlab = "Residuals")
+plot(pred, resid, pch = 16, cex = 0.6,
+     xlab = "Predicted", ylab = "Residual",
+     main = "Residuals vs Predicted"); abline(h=0, col="red", lwd=2)
+```
+
+## What the trees use
+
+Gain measures how much a split reduces training loss. The first tree below gives one example of how the model partitions the records.
+
+```{r gain}
+imp <- xgb.importance(model = xgb_fit, feature_names = colnames(X))
+print(head(imp, 10))
+
+top_10 <- head(imp, 10)
+top_10$Feature <- factor(top_10$Feature, levels = rev(top_10$Feature))
+
+# horizontal bar
+p1 <- ggplot(top_10, aes(x = Feature, y = Gain)) +
+  geom_col(fill = "steelblue", alpha = 0.8) +
+  coord_flip() +
+  labs(title = "Feature importance by gain",
+       subtitle = "Security-level holdout",
+       x = "Features",
+       y = "Importance (Gain)") +
+  theme_minimal() +
+  theme(plot.title = element_text(size = 14, face = "bold"))
+
+print(p1)
+trees_dt <- xgb.model.dt.tree(model = xgb_fit)
+knitr::kable(head(as.data.frame(trees_dt)[trees_dt$Tree==0,],8))
+```
+
+## Explaining individual predictions with SHAP
+
+The first plot ranks inputs by their average absolute contribution. The second shows how the contribution of the recorded rate varies across securities. The waterfall follows one prediction from the model baseline to its fitted value.
+
+```{r shap}
+X_pred_mat <- X[code_run$test,,drop=FALSE]
+sv <- shapviz(xgb_fit, X_pred=X_pred_mat)
+sv_importance(sv, kind = "bar")
+sv_dependence(sv, v = "interest")
+sv_waterfall(sv, row_id = 1)
+```
+
+## Reading the results
+
+With a random row split, the model can recognise recurring combinations of terms. Keeping security codes together raises mean absolute error by `r round(100*(results$MAE[4]-results$MAE[2]),2)` percentage points in this run. The training mean makes a useful comparison because the ratio often reaches its cap. On unseen codes, XGBoost cuts the error from `r round(100*results$MAE[3],2)` to `r round(100*results$MAE[4],2)` points.
+
+Issue size has the largest share of gain in this run. It also appears in the denominator of the response, so I would be cautious about interpreting that ranking as evidence about investor behaviour.
+
+# What I would check next
+
+The model describes a capped ratio based on reported ownership. A security with a long history carries more weight because it appears more often. Even the security split can include the same issuer on both sides. I would next test a later period and hold out complete issuers. To study demand at launch directly, I would need order and allotment data for each offering.
+
+# Reproduction details
+
+```{r versions}
+sessionInfo()
+```

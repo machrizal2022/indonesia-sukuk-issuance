@@ -1,6 +1,6 @@
 # Predicting Sukuk Issuance Viability in Indonesia
 
-[Read the original project notebook](sukuk-issuance.Rmd)
+[View the HTML report](https://machrizal2022.github.io/indonesia-sukuk-issuance/) · [Read the original project notebook](sukuk-issuance.Rmd)
 
 I looked at how issue size, profit-sharing rates, and tenor relate to sukuk subscriptions in Indonesia. I combined monthly securities and ownership records from KSEI for 2023 and 2024. In the notebook, I estimate a subscription ratio by dividing reported ownership by the original issue amount and capping the result at 100%. The ratio reflects the holdings recorded on each reporting date.
 

@@ -8,4 +8,3 @@ data/
 *.knit.md
 *.utf8.md
 .DS_Store
-/sukuk-issuance.Rmd
